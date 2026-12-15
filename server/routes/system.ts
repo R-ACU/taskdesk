@@ -4,6 +4,7 @@ import { cleanEnv } from '../env.ts';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { GIT_STATUS_CAP, runCapped } from '../capout.ts';
 import os from 'node:os';
 import path from 'node:path';
 import { meshConfig } from '../mesh.ts';
@@ -208,24 +209,28 @@ function walkthroughReady(): boolean {
   }
 }
 
-/** Branch and uncommitted changes of the task folder, for the header and the side panel. */
-export function gitInfo(cwd: string): { branch: string | null; changed: number; ahead: number } {
-  const git = (...args: string[]) => {
-    try {
-      // Without the service's keys in git's environment, and no fsmonitor hook of the repository's config.
-      return execFileSync('git', ['-c', 'core.fsmonitor=false', '-C', cwd, ...args], { encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'], env: cleanEnv() }).trim();
-    } catch {
-      return null;
-    }
-  };
-  const branch = git('rev-parse', '--abbrev-ref', 'HEAD');
-  const status = git('status', '--porcelain');
-  const ahead = git('rev-list', '--count', '@{u}..HEAD');
-  return { branch, changed: status ? status.split('\n').filter(Boolean).length : 0, ahead: Number(ahead ?? 0) || 0 };
+type GitInfo = { branch: string | null; changed: number; ahead: number };
+
+// Per folder: the running `git status`, and one follow-up run shared by everyone who asked meanwhile.
+const gitInfoRuns = new Map<string, { run: Promise<GitInfo>; next?: Promise<GitInfo> }>();
+
+/**
+ * Branch and uncommitted changes of the task folder, for the header and the side panel. Async, since sync git here
+ * froze the whole service. The long timeout lets git finish once and save its refreshed index.
+ */
+export function gitInfo(cwd: string): Promise<GitInfo> {
+  const running = gitInfoRuns.get(cwd);
+  if (running) return (running.next ??= running.run.then(() => gitInfo(cwd)));
+  // Without the service's keys in git's environment, and no fsmonitor hook of the repository's config.
+  const run = runCapped('git', ['-c', 'core.fsmonitor=false', '-C', cwd, 'status', '--porcelain=v2', '--branch'], { env: cleanEnv(), timeoutMs: 15_000, cap: GIT_STATUS_CAP })
+    .then((r) => parseGitStatus(r.code === 0 || r.over ? r.out : null))
+    .finally(() => gitInfoRuns.delete(cwd));
+  gitInfoRuns.set(cwd, { run });
+  return run;
 }
 
 /** `git status --porcelain=v2 --branch` in the gitInfo shape (branch "HEAD" when detached, as rev-parse says). */
-export function parseGitStatus(out: string | null): { branch: string | null; changed: number; ahead: number } {
+export function parseGitStatus(out: string | null): GitInfo {
   if (out === null) return { branch: null, changed: 0, ahead: 0 };
   let branch: string | null = null;
   let ahead = 0;
@@ -245,7 +250,7 @@ export function parseGitStatus(out: string | null): { branch: string | null; cha
  * not read another user's repository as its own (and never marks it safe for itself). One call, 5 s at most.
  * Without a person: gitInfo as before.
  */
-export async function gitInfoAs(person: Person | undefined, cwd: string): Promise<{ branch: string | null; changed: number; ahead: number }> {
+export async function gitInfoAs(person: Person | undefined, cwd: string): Promise<GitInfo> {
   if (!person || !isMultiplayer()) return gitInfo(cwd);
   const out = await new Promise<string | null>((resolve) => {
     let child: ReturnType<typeof runAs>;
