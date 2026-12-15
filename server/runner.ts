@@ -19,7 +19,6 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { can, capsOf, foreignSession, unsupported, type Engine } from './engines.ts';
-import { execFileSync } from 'node:child_process';
 import { query, tool, createSdkMcpServer, forkSession, getSessionMessages, type McpServerConfig, type Options, type SDKMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
 import { loadLedgerRows, loadRows, observeAntigravityTurn, observeUsage, recordCodexUsage, type UsageKind } from './usagelog.ts';
@@ -5465,7 +5464,31 @@ async function readSessionFile(task: Task, script: string, label: string): Promi
         setTimeout(() => { child.kill(); done(); }, 15_000).unref();
       });
     }
-    return execFileSync('bash', ['-c', script], { encoding: 'utf8', timeout: 15_000, maxBuffer: SESSION_FILE_CAP, stdio: ['ignore', 'pipe', 'ignore'] });
+    // Never a sync call here: the code snapshot before a turn and a rewind (gitsnap.ts) run git over the whole checkout,
+    // seconds in a big one, and the service would stand still meanwhile (no other task streams, the app gets no answer).
+    return await new Promise<string>((resolve) => {
+      // A process group of its own, so a timeout ends the git it started too, not only bash (as `runGate` in schedgate.ts).
+      const child = spawn('bash', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      const out = capOutput(child, [child.stdout], SESSION_FILE_CAP);
+      // Too long gives nothing, also when a command the script started still holds its output open.
+      const timer = setTimeout(() => {
+        try {
+          process.kill(-child.pid!, 'SIGKILL');
+        } catch {
+          child.kill('SIGKILL');
+        }
+        resolve('');
+      }, 15_000);
+      child.once('error', () => {
+        clearTimeout(timer);
+        resolve('');
+      });
+      // On 'close' all its output is in. A run that failed or printed past the cap gives nothing.
+      child.once('close', (code) => {
+        clearTimeout(timer);
+        resolve(code === 0 && !out.over ? out.text : '');
+      });
+    });
   } catch {
     return '';
   }
