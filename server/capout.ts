@@ -66,7 +66,9 @@ export function runCapped(cmd: string, args: string[], opts: { cwd?: string; env
   return new Promise((resolve) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      // Its own process group to end it whole; Windows has none (and a detached child there gets a console window), so
+      // there `child.kill` below ends git alone.
+      child = spawn(cmd, args, { cwd: opts.cwd, env: opts.env, detached: process.platform !== 'win32', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch {
       return resolve({ code: null, out: '', over: false, timedOut: false });
     }
